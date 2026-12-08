@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import copy
 import importlib
 import logging
@@ -4788,6 +4789,192 @@ def test_prefix_pressure_is_deferred_not_a_cache_miss(
     with pytest.raises(P.APCAdmissionError, match="deferred"):
         manager.lookup_exact_cache(tokens + [99], defer_on_pressure=True)
     assert manager.lookup_exact_cache([999] * 17, defer_on_pressure=True) == (None, 0)
+
+
+@pytest.mark.parametrize("fail_layer", [False, True])
+@pytest.mark.parametrize("factory", [C.KVCache, lambda: C.QuantizedKVCache(32, 8)])
+def test_exact_disk_restore_reserves_layers_under_pressure(
+    factory, fail_layer, managers, monkeypatch
+):
+    monkeypatch.setenv("APC_DISK_MIN_FREE_RAM_GB", "0")
+    prefix = list(range(32))
+    request = prefix + [100] * 500
+    recurrent = C.ArraysCache(1)
+    recurrent[0] = mx.ones((1, 8), dtype=mx.float16)
+    layers = [filled(factory(), 32, heads=1, dim=64) for _ in range(3)]
+    writer = managers("disk-only", budget=0)
+    assert writer.store_exact_cache(prefix, [recurrent, *layers])
+    writer.close()
+    reader = managers("disk-only", budget=0)
+    expected, _ = reader.lookup_exact_cache(request)
+    assert expected is not None
+    reader.memory_plan.components = []
+    reader._prefill_reserve_bytes = 0
+    before = reader.memory_plan.components
+    grouped = 2 * reader.memory_plan.restore_bytes(expected, len(prefix), len(request))
+    headroom = grouped - 1
+    monkeypatch.setattr(reader, "_memory_headroom", lambda: headroom)
+    calls = []
+    reserve = P.reserve_checkpoint_capacity
+
+    def record_reserve(cache, **kwargs):
+        nonlocal headroom
+        reserve(cache, **kwargs)
+        if isinstance(cache, type(layers[0])):
+            calls.append(cache)
+            if fail_layer:
+                headroom = 0
+
+    monkeypatch.setattr(P, "reserve_checkpoint_capacity", record_reserve)
+    if fail_layer:
+        with pytest.raises(P.APCAdmissionError, match="deferred"):
+            reader.lookup_exact_cache(request, defer_on_pressure=True)
+        assert len(calls) == 1
+        assert reader.memory_plan.components is before
+        assert reader._prefill_reserve_bytes == 0
+        assert reader.stats.disk_hits == 1  # Only the initial reference restore.
+        return
+
+    restored, count = reader.lookup_exact_cache(request)
+    assert count == len(prefix) and len(calls) == 3
+    for actual, reference in zip(restored, expected):
+        assert type(actual) is type(reference)
+        assert_cache_state_close(actual.state, reference.state)
+        assert P._cache_nbytes(actual) == P._cache_nbytes(reference)
+
+
+def test_exact_disk_admission_failure_keeps_ram_fallback(managers, monkeypatch):
+    monkeypatch.setenv("APC_DISK_MIN_FREE_RAM_GB", "0")
+    prefix = list(range(32))
+    writer = managers("disk-only", budget=0)
+    assert writer.store_exact_cache(prefix, [allocated(32)])
+    writer.close()
+    reader = managers("disk", budget=1 << 20)
+    cached = allocated(24)
+    assert reader.store_exact_cache(prefix[:24], [cached])
+    monkeypatch.setattr(reader, "_reserve_disk_checkpoint", lambda *args: False)
+
+    restored, count = reader.lookup_exact_cache(prefix + [999], defer_on_pressure=True)
+
+    assert count == 24
+    assert_cache_state_close(restored[0].state, cached.state)
+    assert reader.stats.disk_hits == 0
+
+
+@pytest.mark.parametrize("final_only", [False, True])
+def test_exact_checkpoint_final_only_keeps_final_ram_fallback(managers, final_only):
+    manager = managers("disk", budget=1 << 20, checkpoint_final_only=final_only)
+    kv = allocated(32)
+    final = list(range(32))
+    intermediate = list(range(60, 92))
+    assert manager.store_exact_cache(final, [kv], extra_hash=3)
+    assert manager.store_exact_cache(intermediate, [kv], extra_hash=5, is_final=False)
+    manager.disk.flush()
+    assert len(manager._exact_cache) == (1 if final_only else 2)
+    restored, count = manager.lookup_exact_cache(intermediate + [99] * 16, extra_hash=5)
+    assert restored is not None and count == len(intermediate)
+    assert len(manager._exact_cache) == (1 if final_only else 2)
+    assert manager.stats.disk_hits == int(final_only)
+    assert manager.lookup_exact_cache(final + [99], extra_hash=3)[1] == len(final)
+    assert manager.stats.disk_hits == int(final_only)
+    assert manager.lookup_exact_cache(intermediate + [99], extra_hash=5)[1] == len(
+        intermediate
+    )
+    assert len(manager._exact_cache) == 2
+
+
+def test_intermediate_checkpoint_can_stay_in_ram_if_ssd_store_fails(
+    managers, monkeypatch
+):
+    manager = managers("disk", budget=1 << 20, checkpoint_final_only=True)
+    monkeypatch.setattr(manager.disk, "save_exact_cache", lambda *a, **k: False)
+    assert manager.store_exact_cache(list(range(32)), [allocated(32)], is_final=False)
+    assert len(manager._exact_cache) == 1
+
+
+@pytest.mark.parametrize("corruption", ["bit_flip", "truncate", "zeroed"])
+def test_verified_exact_disk_rejects_corruption_and_recovers(tmp_path, corruption):
+    tokens = list(range(32))
+    cache = [allocated(32)]
+    key = P._sequence_hash(tokens, 0, 16)
+    options = {"disk_verify_exact": True}
+    with contextlib.closing(P.DiskBlockStore(tmp_path, namespace="verified")) as legacy:
+        assert legacy.save_exact_cache(key, tokens, 0, cache, synchronous=True)
+        legacy_file = legacy._exact_index[key]
+    with contextlib.closing(
+        P.DiskBlockStore(tmp_path, namespace="verified", overrides=options)
+    ) as disk:
+        assert disk.load_exact_cache(key) is None
+        assert disk.save_exact_cache(key, tokens, 0, cache)
+        disk.flush()
+        path = disk._exact_index[key]
+        expected_size = path.stat().st_size
+    with contextlib.closing(
+        P.DiskBlockStore(tmp_path, namespace="verified", overrides=options)
+    ) as disk:
+        assert_cache_state_close(disk.load_exact_cache(key)[2][0].state, cache[0].state)
+        with path.open("r+b") as stream:
+            stream.seek(-1, 2)
+            if corruption == "zeroed":
+                stream.truncate(0)
+            elif corruption == "truncate":
+                stream.truncate()
+            else:
+                offset = stream.tell()
+                last = stream.read(1)
+                stream.seek(offset)
+                stream.write(bytes([last[0] ^ 1]))
+        assert disk.load_exact_cache(key) is None
+        assert disk.save_exact_cache(key, tokens, 0, cache, synchronous=True)
+        assert_cache_state_close(disk.load_exact_cache(key)[2][0].state, cache[0].state)
+        assert disk.disk_bytes == expected_size
+        assert legacy_file.is_file()
+
+
+def test_verified_exact_read_uses_the_verified_inode(tmp_path, monkeypatch):
+    tokens = list(range(32))
+    key = P._sequence_hash(tokens, 0, 16)
+    options = {"disk_verify_exact": True}
+    original, different = allocated(32, value=1), allocated(32, value=2)
+    with (
+        contextlib.closing(
+            P.DiskBlockStore(tmp_path, namespace="first", overrides=options)
+        ) as first,
+        contextlib.closing(
+            P.DiskBlockStore(tmp_path, namespace="second", overrides=options)
+        ) as second,
+    ):
+        assert first.save_exact_cache(key, tokens, 0, [original], synchronous=True)
+        assert second.save_exact_cache(key, tokens, 0, [different], synchronous=True)
+        decode = first._decode_exact_cache
+
+        def replace_then_decode(*args):
+            second._exact_index[key].replace(first._exact_index[key])
+            return decode(*args)
+
+        monkeypatch.setattr(first, "_decode_exact_cache", replace_then_decode)
+        restored = first.load_exact_cache(key)
+        assert restored is not None
+        assert_cache_state_close(restored[2][0].state, original.state)
+
+
+def test_exact_digest_failure_never_publishes_partial_file(tmp_path, monkeypatch):
+    tokens = list(range(32))
+    key = P._sequence_hash(tokens, 0, 16)
+    with contextlib.closing(
+        P.DiskBlockStore(tmp_path, overrides={"disk_verify_exact": True})
+    ) as disk:
+
+        def interrupted(path):
+            raise OSError("simulated sync failure")
+
+        monkeypatch.setattr(P, "_seal_exact_file", interrupted)
+        assert not disk.save_exact_cache(
+            key, tokens, 0, [allocated(32)], synchronous=True
+        )
+        assert disk.load_exact_cache(key) is None
+        assert not list(disk.dir.glob("*.safetensors"))
+        assert disk.disk_bytes == 0
 
 
 def test_prefill_admission_is_authoritative_before_merge(memory_manager, monkeypatch):

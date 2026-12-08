@@ -53,9 +53,21 @@ import re
 import threading
 import time
 from collections import OrderedDict
+from contextlib import nullcontext
+from copy import copy
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import (
+    Any,
+    BinaryIO,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 import mlx.core as mx
 import numpy as np
@@ -63,6 +75,7 @@ import numpy as np
 from ._stream_cleanup import clear_mlx_streams
 from .apc_adapters import (
     build_prefix_cache_plan_from_caches,
+    cache_memory_components,
     reserve_checkpoint_capacity,
 )
 from .apc_coordinator import APCCoordinator, PrefillMemoryPlan
@@ -722,14 +735,58 @@ def _safe_namespace(name: str) -> str:
     return safe[:128]
 
 
-def _read_safetensors_header(path: Path) -> Optional[Tuple[dict, dict, int]]:
+_EXACT_DIGEST_KEY = "apc_exact_sha256"
+_EXACT_DIGEST_SLOT = re.compile(rb'"apc_exact_sha256"\s*:\s*"([a-f0-9]{64})"')
+_EXACT_DIGEST_EMPTY = b"0" * 64
+
+
+def _exact_file_digest(stream: BinaryIO) -> Tuple[int, bytes, bytes]:
+    """Hash the whole safetensors file with its own digest slot zeroed."""
+    length_bytes = stream.read(8)
+    header_length = int.from_bytes(length_bytes, "little")
+    if len(length_bytes) != 8 or not 0 < header_length <= 64 * 1024 * 1024:
+        raise ValueError("invalid exact checkpoint header length")
+    header = stream.read(header_length)
+    if len(header) != header_length:
+        raise ValueError("truncated exact checkpoint header")
+    slots = list(_EXACT_DIGEST_SLOT.finditer(header))
+    if len(slots) != 1:
+        raise ValueError("invalid exact checkpoint digest slot")
+    slot = slots[0]
+    start, end = slot.span(1)
+    digest = hashlib.sha256(length_bytes)
+    digest.update(header[:start])
+    digest.update(_EXACT_DIGEST_EMPTY)
+    digest.update(header[end:])
+    for chunk in iter(lambda: stream.read(1 << 20), b""):
+        digest.update(chunk)
+    return 8 + start, slot[1], digest.hexdigest().encode("ascii")
+
+
+def _seal_exact_file(path: Path) -> None:
+    with path.open("r+b") as stream:
+        offset, _, digest = _exact_file_digest(stream)
+        stream.seek(offset)
+        stream.write(digest)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _require_exact_digest(stream: BinaryIO) -> None:
+    _, expected, actual = _exact_file_digest(stream)
+    if expected != actual:
+        raise ValueError("exact checkpoint checksum mismatch")
+    stream.seek(0)
+
+
+def _read_safetensors_header(path: Path | BinaryIO) -> Optional[Tuple[dict, dict, int]]:
     """Read a safetensors header without touching tensor payload bytes.
 
     Returns ``(tensor_entries, metadata, data_start)`` where ``data_start`` is
     the absolute file offset of the tensor data buffer.
     """
     try:
-        with open(path, "rb") as f:
+        with path.open("rb") if isinstance(path, Path) else nullcontext(path) as f:
             head_bytes = f.read(8)
             if len(head_bytes) < 8:
                 return None
@@ -1007,7 +1064,7 @@ def _mlx_array_from_safetensors_bytes(buf, entry: dict) -> Optional[mx.array]:
 
 
 def _read_safetensors_tensor(
-    path: Path, data_start: int, entry: dict
+    path: Path | BinaryIO, data_start: int, entry: dict
 ) -> Optional[mx.array]:
     if entry.get(_EMPTY_TENSOR_MARKER) is True:
         try:
@@ -1019,7 +1076,7 @@ def _read_safetensors_tensor(
         return None
     start, end, _ = bounds
     try:
-        with open(path, "rb") as f:
+        with path.open("rb") if isinstance(path, Path) else nullcontext(path) as f:
             f.seek(data_start + start)
             raw = f.read(end - start)
             if len(raw) != end - start:
@@ -1167,7 +1224,13 @@ class DiskBlockStore:
         *,
         overrides: Optional[dict] = None,
     ):
-        self.dir = Path(root) / _safe_namespace(namespace)
+        self.verify_exact = str(
+            _setting(overrides, "disk_verify_exact", "APC_DISK_VERIFY_EXACT", False)
+        ).lower() in ("1", "true", "yes")
+        root = Path(root)
+        if self.verify_exact:
+            root = root / "verified-exact-v1"
+        self.dir = root / _safe_namespace(namespace)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.max_bytes = max_bytes
         self.evictions = 0  # cumulative shard deletions by _maybe_evict
@@ -1342,6 +1405,18 @@ class DiskBlockStore:
         for p in self.dir.glob(f"*{self.SUFFIX}"):
             if not p.is_file() or self._is_canonical_store_file(p):
                 continue
+            if self.verify_exact:
+                # Another store instance can be opening the same namespace.
+                owner = re.search(r"\.(\d+)-\d+\.safetensors$", p.name)
+                if owner is not None:
+                    try:
+                        os.kill(int(owner[1]), 0)
+                    except ProcessLookupError:
+                        pass
+                    except PermissionError:
+                        continue
+                    else:
+                        continue
             try:
                 p.unlink()
                 n += 1
@@ -1379,6 +1454,8 @@ class DiskBlockStore:
                         pass
                     continue
                 if self._is_canonical_exact(p):
+                    if self.verify_exact and _EXACT_DIGEST_KEY not in metadata:
+                        continue
                     try:
                         cache_hash = int(metadata.get("cache_hash", ""))
                     except (TypeError, ValueError):
@@ -1632,7 +1709,39 @@ class DiskBlockStore:
         min_capacity_tokens: Optional[int],
         prefix_len: Optional[int] = None,
     ) -> Optional[Tuple[Tuple[int, ...], int, List[Any]]]:
-        parsed = self._open_shard_header(path)
+        if not self.verify_exact:
+            restored = self._decode_exact_cache(
+                path, self._open_shard_header(path), min_capacity_tokens, prefix_len
+            )
+        else:
+            try:
+                with path.open("rb") as stream:
+                    _require_exact_digest(stream)
+                    # Decode from the same inode even if eviction or a writer
+                    # replaces the pathname while the reader is active.
+                    restored = self._decode_exact_cache(
+                        stream,
+                        _read_safetensors_header(stream),
+                        min_capacity_tokens,
+                        prefix_len,
+                    )
+            except (OSError, ValueError) as error:
+                logger.warning("APC exact checkpoint verification failed: %s", error)
+                return None
+        if restored is not None:
+            try:
+                os.utime(path, None)
+            except OSError:
+                pass
+        return restored
+
+    def _decode_exact_cache(
+        self,
+        path: Path | BinaryIO,
+        parsed: Optional[Tuple[dict, dict, int]],
+        min_capacity_tokens: Optional[int],
+        prefix_len: Optional[int],
+    ) -> Optional[Tuple[Tuple[int, ...], int, List[Any]]]:
         if parsed is None:
             return None
         tensor_entries, metadata, data_start = parsed
@@ -1680,15 +1789,11 @@ class DiskBlockStore:
             prompt_cache.append(loaded)
         if eval_targets:
             mx.eval(eval_targets)
-        try:
-            os.utime(path, None)
-        except OSError:
-            pass
         return token_ids, extra_hash, prompt_cache
 
     def _load_exact_cache_entry(
         self,
-        path: Path,
+        path: Path | BinaryIO,
         tensor_entries: dict,
         metadata: dict,
         data_start: int,
@@ -2605,7 +2710,18 @@ class DiskBlockStore:
     ) -> bool:
         path = self._shard_path(shard_id)
         # Already on disk? Just dedup.
-        if path.exists():
+        already_present = path.exists()
+        if (
+            already_present
+            and self.verify_exact
+            and isinstance(payload, _DiskExactCacheSnapshot)
+        ):
+            try:
+                with path.open("rb") as stream:
+                    _require_exact_digest(stream)
+            except (OSError, ValueError):
+                already_present = False
+        if already_present:
             with self._index_lock:
                 # Make sure index reflects it (e.g. after restart).
                 if isinstance(payload, _DiskExactCacheSnapshot):
@@ -2900,6 +3016,8 @@ class DiskBlockStore:
             ),
             "store_id": self._exact_id_for(snapshot.cache_hash),
         }
+        if self.verify_exact:
+            metadata[_EXACT_DIGEST_KEY] = _EXACT_DIGEST_EMPTY.decode("ascii")
         arrays: dict[str, mx.array] = {}
         for i, c in enumerate(snapshot.prompt_cache):
             if not self._snapshot_exact_cache_entry(c, f"c{i}", arrays, metadata):
@@ -2916,8 +3034,26 @@ class DiskBlockStore:
         tag = f"{os.getpid()}-{threading.get_ident()}"
         tmp = path.parent / f"{path.stem}.{tag}{self.SUFFIX}"
         try:
+            previous_size = path.stat().st_size
+        except FileNotFoundError:
+            previous_size = None
+        try:
             mx.save_safetensors(str(tmp), arrays, metadata=metadata)
+            if self.verify_exact:
+                _seal_exact_file(tmp)
             os.replace(tmp, path)
+            if self.verify_exact:
+                try:
+                    fd = os.open(path.parent, os.O_RDONLY)
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                except OSError as error:
+                    logger.warning(
+                        "APC synced snapshot but could not sync its directory: %s",
+                        error,
+                    )
         finally:
             # A failed MLX serialization can leave a zero-byte sibling. It is
             # never a valid cache shard and should not survive until restart.
@@ -2925,10 +3061,21 @@ class DiskBlockStore:
                 tmp.unlink(missing_ok=True)
             except OSError:
                 pass
-        try:
-            self._disk_bytes += path.stat().st_size
-        except OSError:
-            pass
+        if self.verify_exact and previous_size is not None:
+            # Repair may replace a file whose actual size diverged from the
+            # byte count recorded when it was published.
+            self._disk_bytes = 0
+            for stored in self.dir.glob(f"*{self.SUFFIX}"):
+                if self._is_canonical_store_file(stored):
+                    try:
+                        self._disk_bytes += stored.stat().st_size
+                    except FileNotFoundError:
+                        pass
+        else:
+            try:
+                self._disk_bytes += path.stat().st_size - (previous_size or 0)
+            except OSError:
+                pass
         with self._index_lock:
             self._exact_index[int(snapshot.cache_hash)] = path
         self._maybe_evict()
@@ -3138,6 +3285,11 @@ class APCManager:
                 )
             ),
         )
+        self.checkpoint_final_only = str(
+            _setting(
+                overrides, "checkpoint_final_only", "APC_CHECKPOINT_FINAL_ONLY", False
+            )
+        ).lower() in ("1", "true", "yes")
         # If free RAM (best-effort reading) drops below this, skip disk
         # promotion this turn and fall back to memory-only matching. The
         # request still serves correctly — it just doesn't get the warm-
@@ -3371,6 +3523,53 @@ class APCManager:
                     boundary = max(boundary, shared)
         return boundary
 
+    def _reserve_disk_checkpoint(
+        self, prompt_cache: List[Any], prefix_len: int, capacity: int
+    ) -> bool:
+        """Materialize a fresh disk checkpoint without committing failed plans."""
+        plan = copy(self.memory_plan)
+        size = _cache_nbytes(prompt_cache)
+        prefill_reserve = plan.observe_cache(prompt_cache, prefix_len, live_bytes=size)
+        expanded = plan.restore_bytes(prompt_cache, prefix_len, capacity)
+        if self._make_room(max(prefill_reserve, 2 * expanded)):
+            targets = []
+            for entry in prompt_cache:
+                reserve_checkpoint_capacity(
+                    entry, min_capacity_tokens=capacity, eval_targets=targets
+                )
+            if targets:
+                mx.eval(targets)
+        else:
+            # The disk loader owns these entries. Expand one layer at a time
+            # so only that layer needs both source and output buffers live.
+            layers = [
+                cache_memory_components([entry], prefix_len) for entry in prompt_cache
+            ]
+            if any(profile.fallback for layer in layers for profile in layer):
+                return False
+            for entry, profiles in zip(prompt_cache, layers):
+                old = sum(profile.source_bytes for profile in profiles)
+                new = sum(max(p.source_bytes, p.footprint(capacity)) for p in profiles)
+                allocation = old + new if new > old else 0
+                prefill_reserve = plan.reserve_bytes(_cache_nbytes(prompt_cache))
+                if not self._make_room(max(prefill_reserve, allocation)):
+                    return False
+                targets = []
+                reserve_checkpoint_capacity(
+                    entry, min_capacity_tokens=capacity, eval_targets=targets
+                )
+                if targets:
+                    mx.eval(targets)
+                if allocation:
+                    del targets
+                    mx.clear_cache()
+            if not self._make_room(plan.reserve_bytes(_cache_nbytes(prompt_cache))):
+                return False
+        self._prefill_reserve_bytes = self.memory_plan.observe(
+            plan.components, live_bytes=_cache_nbytes(prompt_cache)
+        )
+        return True
+
     def lookup_exact_cache(
         self,
         token_ids: Sequence[int],
@@ -3469,41 +3668,27 @@ class APCManager:
                         and len(stored_tokens) == disk_prefix_len
                         and token_tuple[:disk_prefix_len] == stored_tokens
                     ):
-                        size = _cache_nbytes(prompt_cache)
-                        self._prefill_reserve_bytes = self.memory_plan.observe_cache(
-                            prompt_cache, disk_prefix_len, live_bytes=size
-                        )
-                        expanded_bytes = self.memory_plan.restore_bytes(
+                        if not self._reserve_disk_checkpoint(
                             prompt_cache, disk_prefix_len, prompt_capacity_tokens
-                        )
-                        if not self._make_room(2 * expanded_bytes):
+                        ):
                             with self.lock:
                                 self.stats.memory_skips += 1
                             restore_deferred = True
-                            # Drop disk buffers and credit before memory fallback.
+                            # Release any partially expanded disk buffers before
+                            # trying the selected RAM snapshot.
                             loaded = prompt_cache = None
-                            self._prefill_reserve_bytes = (
-                                self.memory_plan.reserve_bytes()
-                            )
+                            mx.clear_cache()
                         else:
-                            eval_targets = []
-                            for entry in prompt_cache:
-                                reserve_checkpoint_capacity(
-                                    entry,
-                                    min_capacity_tokens=prompt_capacity_tokens,
-                                    eval_targets=eval_targets,
-                                )
-                            if eval_targets:
-                                mx.eval(eval_targets)
                             size = _cache_nbytes(prompt_cache)
-                            self._prefill_reserve_bytes = (
-                                self.memory_plan.reserve_bytes(size)
-                            )
                             # Retain a copy; generation mutates the returned cache.
                             # Reads run unlocked. Resets leave tensors valid but move
                             # hit counts to the new stats window.
                             if (
                                 self._exact_cache_max > 0
+                                and (
+                                    not self.checkpoint_final_only
+                                    or disk_prefix_len == max_len
+                                )
                                 and size <= self.memory_max_bytes
                                 and self._make_room(size, retain_bytes=size)
                             ):
@@ -3568,12 +3753,32 @@ class APCManager:
             self.stats.matched_tokens += prefix_len
         return prompt_cache, prefix_len
 
+    def _spill_exact_cache(
+        self, key, tokens, extra_hash, prompt_cache, *, require_resident=False
+    ) -> bool:
+        if (
+            self.disk is None
+            or not build_prefix_cache_plan_from_caches(prompt_cache).restorable
+        ):
+            return False
+        # Borrow the generation cache only during synchronous serialization.
+        if not self.disk.save_exact_cache(
+            key, tokens, extra_hash, prompt_cache, synchronous=True
+        ):
+            return False
+        if require_resident and not self.disk.exact_cache_bytes(key):
+            return False
+        with self.lock:
+            self.stats.exact_stores += 1
+        return True
+
     def store_exact_cache(
         self,
         token_ids: Sequence[int],
         prompt_cache: Sequence[Any],
         *,
         extra_hash: int = 0,
+        is_final: bool = True,
     ) -> bool:
         """Store a full prompt-cache snapshot for exact-prefix reuse."""
         if len(token_ids) < self.exact_cache_min_tokens:
@@ -3585,8 +3790,16 @@ class APCManager:
         self._prefill_reserve_bytes = self.memory_plan.observe_cache(
             prompt_cache, len(token_tuple), live_bytes=size
         )
+        key = _sequence_hash(token_tuple, extra_hash, self.block_size)
         if self.disk is not None:
             self.disk.flush()
+        prefer_disk = (
+            self.disk is not None and self.checkpoint_final_only and not is_final
+        )
+        if prefer_disk and self._spill_exact_cache(
+            key, token_tuple, extra_hash, prompt_cache, require_resident=True
+        ):
+            return True
         retain = (
             self._exact_cache_max > 0
             and size <= self.memory_max_bytes
@@ -3596,21 +3809,9 @@ class APCManager:
             self._make_room()
             with self.lock:
                 self.stats.memory_skips += 1
-            if self.disk is None:
-                return False
-            if not build_prefix_cache_plan_from_caches(prompt_cache).restorable:
-                return False
-            # Serialize the live state on its producer thread. It cannot be
-            # queued by reference: generation will mutate it after this call.
-            # This path avoids a second full snapshot just to spill to disk.
-            key = _sequence_hash(token_tuple, extra_hash, self.block_size)
-            stored = self.disk.save_exact_cache(
-                key, token_tuple, extra_hash, prompt_cache, synchronous=True
+            return not prefer_disk and self._spill_exact_cache(
+                key, token_tuple, extra_hash, prompt_cache
             )
-            if stored:
-                with self.lock:
-                    self.stats.exact_stores += 1
-            return stored
         copied = _clone_prompt_cache_for_apc(prompt_cache)
         if copied is None:
             types = [type(c).__name__ for c in prompt_cache]
@@ -3627,7 +3828,6 @@ class APCManager:
                     token_len=len(token_tuple),
                 )
             return False
-        key = _sequence_hash(token_tuple, extra_hash, self.block_size)
         stored = False
         with self.lock:
             if self._exact_cache_max > 0:
